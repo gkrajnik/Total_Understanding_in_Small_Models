@@ -218,7 +218,7 @@ def _write_calculation_xlsx(path, sheets, decimals):
                 write_cell(header, f"{_excel_column(col_index)}{header_row}", text, 3)
             for row_index, values in enumerate(sheet["rows"], start_row):
                 row = element(data, "row", r=str(row_index))
-                if sheet["name"] == "Overview":
+                if sheet["name"] in ("Overview", "Scaling Guide"):
                     lines = max(math.ceil(len(str(value)) / max(1, width - 2))
                                 for value, width in zip(values, sheet["widths"]))
                     row.set("ht", str(max(25, 17 * lines)))
@@ -258,7 +258,7 @@ def _write_calculation_xlsx(path, sheets, decimals):
         archive.writestr("[Content_Types].xml", xml(content_types))
         custom = ET.Element("Properties", xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties")
         prop = ET.SubElement(custom, "property", fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}", pid="2", name="OSRPLayout")
-        ET.SubElement(prop, "{http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes}lpwstr").text = "chronological-v3"
+        ET.SubElement(prop, "{http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes}lpwstr").text = "chronological-v4-scaling"
         archive.writestr("docProps/custom.xml", xml(custom))
 
 
@@ -456,14 +456,130 @@ def _chronological_calculation_sheets(sheets, sequence, states, w_in, w_rec,
     for name in ["Hidden States", "Recurrent Terms", "Hidden Calculations"]:
         by_name[name]["description"] = "SUMMARY REFERENCE (not another processing step). " + by_name[name]["description"]
     ordered.extend(by_name[name] for name in ["Hidden States", "Recurrent Terms", "Hidden Calculations",
-                                             "Rescale Factors", "Rescaled Recurrent", "Rescaled Output"])
+                                             "Scaling Guide", "Rescale Factors", "Scaling Parameters",
+                                             "Rescaled Recurrent", "Rescaled Output",
+                                             "Scaling Hidden States", "Scaling Scores"])
     overview["rows"].extend([
         ["Chronological tabs", "01 Weights -> 01 Cells -> 01 Computation -> 01 Output -> 02 Weights ...", "Repeat for every input. Each Output tab's native activations feed the next Weights tab. Only the final hidden state supplies the output layer."],
-        ["Heatmaps", "Embedded above each table", "Images are snapshots of this export and do not update if cells are edited in Excel. The same data appears in the numerical table below."],
+        ["Heatmaps", "Above processing and matrix tables", "Images are snapshots of this export and do not update if cells are edited in Excel. Scaling Guide and detailed scaling comparisons use numerical tables."],
         ["Display equations", "Rounded operands are shown for readability", "The blue formula cells use full precision. Multiplying the rounded numbers by hand can therefore differ slightly from the displayed rounded result."],
         ["Reference tabs", "After Final Output", "Hidden States, Recurrent Terms and Hidden Calculations summarize the whole run. Rescaling is an alternative view of the fixed model, not another input-processing step."],
     ])
     return ordered
+
+
+def _add_scaling_sheets(add, model, inputs, sequence, states, scores):
+    """Explain the original -> normalized transformation in either trace mode."""
+    from copy import deepcopy
+
+    F = _ExcelFormula
+    def ref(name, col, row):
+        return f"'{name}'!{_excel_column(col)}{row}"
+
+    original = deepcopy(model)
+    snapshot = getattr(model, "analysis_original_state_dict", None)
+    if snapshot is not None:
+        original.load_state_dict(snapshot)
+    basis = "Original model before mode selection" if snapshot is not None else "Supplied model (original provenance unavailable)"
+    normalized = prepare_analysis_model(original, "scaled") if th.all(original.rnn.weight_ih_l0[:, 0] != 0) else None
+    with th.no_grad():
+        original_h = original.rnn(inputs.unsqueeze(-1))[0][0].cpu().tolist()
+        original_scores = original(inputs)[0].cpu().tolist()
+        normalized_h = normalized.rnn(inputs.unsqueeze(-1))[0][0].cpu().tolist() if normalized is not None else None
+        normalized_scores = normalized(inputs)[0].cpu().tolist() if normalized is not None else None
+    wi = original.rnn.weight_ih_l0.detach().cpu().tolist()
+    wr = original.rnn.weight_hh_l0.detach().cpu().tolist()
+    wo = original.linear.weight.detach().cpu().tolist()
+    n = len(wi)
+    d = [abs(row[0]) for row in wi]
+    bi = original.rnn.bias_ih_l0.detach().cpu().tolist() if original.rnn.bias else [0.0] * n
+    br = original.rnn.bias_hh_l0.detach().cpu().tolist() if original.rnn.bias else [0.0] * n
+    mode = getattr(model, "analysis_weight_mode", "unscaled")
+    def divide(expression, a, b):
+        return F(expression, a / b) if b else "Undefined: zero input weight"
+
+    add("Scaling Guide", "How scaling relates to this trace",
+        "Scaling reference tabs always describe the pre-selection model becoming normalized. The numbered processing tabs still use the selected mode. Numbers display two decimals by default; underlying values retain precision.",
+        ["Quantity", "Rule / setting", "Meaning"], [
+            ["Selected trace mode", mode, "Input Weights, Recurrent Weights, Output Weights and all numbered tabs use this mode."],
+            ["Scaling source", basis, "Source parameters are captured by prepare_analysis_model before any weights are changed. Rerun notebook setup after reloading helpers."],
+            ["d[j]", "ABS(original W_hi[j,0])", "Positive normalization divisor for receiving neuron j. See Rescale Factors for all numerical values."],
+            ["Applied divisor", "d[j] in scaled mode; 1 in unscaled mode", "Rescale Factors separates the original normalization divisor from the divisor actually used by this trace."],
+            ["Hidden state", "h_scaled[j] = h_original[j] / d[j]", "Scaling Hidden States compares both native runs and the transformed prediction, including the zero initial state."],
+            ["Input weights", "W_hi_scaled[j,0] = W_hi_original[j,0] / d[j]", "Nonzero input weights become +1 or -1. Input sequence values stay the same."],
+            ["Recurrent weights", "W_hh_scaled[j,k] = W_hh_original[j,k] * d[k] / d[j]", "Rows receive; columns send. Scaling Parameters lists each original weight, both factors, the multiplier and the scaled value."],
+            ["Output weights", "W_oh_scaled[p,k] = W_oh_original[p,k] * d[k]", "The sending activation divided by d[k] cancels the output weight multiplied by d[k]."],
+            ["Hidden biases", "b_scaled[j] = b_original[j] / d[j]", "Both hidden bias vectors divide by d[j]. This example has no biases, so they are zero. Output bias stays unchanged."],
+            ["Why ReLU permits this", "ReLU(z / d) = ReLU(z) / d for d > 0", "Positive division preserves the preactivation sign and whether a neuron activates. Finite precision can cause small differences near zero."],
+            ["Output equivalence", "logits_scaled = logits_original in exact arithmetic", "Scaling Scores shows both native scores and their numerical differences. Scaling does not train the model or improve its task accuracy."],
+            ["Initial state", "h0_scaled = h0_original / d", "The notebook uses zero, which stays zero. A manually supplied nonzero initial state must also be transformed."],
+            ["Validity", "One-layer scalar-input ReLU RNN; d[j] > 0", "This abs(input weight) normalization is undefined at a zero input weight. It is not generally valid for sigmoid or tanh."],
+            ["Snapshot behavior", "Native states, scores and heatmaps are saved snapshots", "Changing a weight cell in Excel does not rerun PyTorch. Rerun the notebook to make a new model trace."],
+        ], [28, 72, 105])
+    add("Rescale Factors", "Original scaling factors and applied divisors",
+        f"Basis: {basis}. d[j] always uses pre-selection input weights, including in scaled mode. Applied divisor is 1 in unscaled mode and d[j] in scaled mode. These are dimensionless factors.",
+        ["Neuron", "Original input weight", "Original divisor d[j]", "Normalized input weight", "Normalized input bias", "Normalized recurrent bias", "Applied divisor in trace", "Selected input weight", "Original input bias", "Original recurrent bias"],
+        [[f"H{j}", wi[j][0], F(f"ABS(B{j+6})", d[j]),
+          divide(f"B{j+6}/C{j+6}", wi[j][0], d[j]),
+          divide(f"I{j+6}/C{j+6}", bi[j], d[j]),
+          divide(f"J{j+6}/C{j+6}", br[j], d[j]),
+          F(f"C{j+6}", d[j]) if mode == "scaled" else 1.0,
+          F(ref("Input Weights", 2, j+6), model.rnn.weight_ih_l0[j,0].detach().item()), bi[j], br[j]] for j in range(n)],
+        [18, 27, 27, 29, 28, 30, 29, 27, 25, 28])
+    rows = []
+    for kind, weights, selected in [
+        ("Recurrent", wr, model.rnn.weight_hh_l0.detach().cpu().tolist()),
+        ("Output", wo, model.linear.weight.detach().cpu().tolist())]:
+        for j, weight_row in enumerate(weights):
+            for k, value in enumerate(weight_row):
+                r = len(rows) + 6
+                receiver = d[j] if kind == "Recurrent" else 1.0
+                multiplier = d[k] / receiver if receiver else None
+                rows.append([kind, f"H{j}" if kind == "Recurrent" else j, f"H{k}", value,
+                    F(ref("Rescale Factors", 3, j+6), receiver) if kind == "Recurrent" else 1.0,
+                    F(ref("Rescale Factors", 3, k+6), d[k]),
+                    divide(f"F{r}/E{r}", d[k], receiver),
+                    F(f"D{r}*G{r}", value * multiplier) if multiplier is not None else "Undefined: zero input weight",
+                    selected[j][k]])
+    add("Scaling Parameters", "Every recurrent and output weight transformation",
+        "Original weight x multiplier = normalized weight. Recurrent multiplier = sending d[k] / receiving d[j]. Output multiplier = sending d[k] (receiving divisor is 1). Selected trace weight is a PyTorch snapshot in the chosen mode.",
+        ["Weight type", "Receiver H / output index", "Sending neuron", "Original weight", "Receiving divisor d[j]", "Sending factor d[k]", "Multiplier d[k]/d[j]", "Normalized weight", "Selected trace weight"],
+        rows, [20, 30, 23, 25, 28, 28, 29, 26, 28])
+    add("Rescaled Recurrent", "Normalized recurrent weights from the original model",
+        "Original W_hh[j,k] x d[k] / d[j]. Rows receive; columns send. Follow each formula to Scaling Parameters for the original weight and numerical multipliers. This reference is the normalized representation in either trace mode.",
+        ["Receiving neuron"] + [f"From H{k}" for k in range(n)],
+        [[f"H{j}"] + [F(ref("Scaling Parameters", 8, 6+j*n+k), rows[j*n+k][7].result)
+                      if isinstance(rows[j*n+k][7], F) else rows[j*n+k][7] for k in range(n)] for j in range(n)], [23] + [17]*n)
+    add("Rescaled Output", "Normalized output weights from the original model",
+        "Original W_oh[p,k] x d[k]. Follow each formula to Scaling Parameters for the original weight and sending factor. The output bias is unchanged.",
+        ["Output index"] + [f"From H{k}" for k in range(n)],
+        [[p] + [F(ref("Scaling Parameters", 8, 6+n*n+p*n+k), rows[n*n+p*n+k][7].result)
+                if isinstance(rows[n*n+p*n+k][7], F) else rows[n*n+p*n+k][7] for k in range(n)] for p in range(len(wo))], [20]+[17]*n, (1,))
+    hidden_rows = []
+    oh = [[0.0]*n] + original_h
+    nh = [[0.0]*n] + normalized_h if normalized_h is not None else None
+    for t in range(len(oh)):
+        for j in range(n):
+            r = len(hidden_rows)+6
+            expected = oh[t][j] / d[j] if d[j] else None
+            native = nh[t][j] if nh is not None else None
+            hidden_rows.append([t, f"H{j}", oh[t][j], F(ref("Rescale Factors",3,j+6),d[j]),
+                divide(f"C{r}/D{r}",oh[t][j],d[j]), native,
+                F(f"F{r}-E{r}",native-expected) if native is not None and expected is not None else None,
+                F(ref("Hidden States",j+4,t+6),states[t][j])])
+    add("Scaling Hidden States", "Hidden activation units before and after scaling",
+        "Step 0 is the zero initial state. Predicted normalized activation = original activation / d[j]. Native normalized values come from a separate PyTorch run with normalized weights. Difference = native normalized minus predicted normalized. Selected trace follows the chosen mode.",
+        ["Step", "Neuron", "Original native activation", "Original divisor d[j]", "Predicted normalized activation", "Native normalized activation", "Floating-point difference", "Selected trace activation"],
+        hidden_rows,[12,17,31,27,36,33,31,31],(1,))
+    score_rows = []
+    for p, value in enumerate(original_scores):
+        r=p+6
+        native = normalized_scores[p] if normalized_scores is not None else None
+        score_rows.append([p,value,native,F(f"C{r}-B{r}",native-value) if native is not None else None,scores[p]])
+    add("Scaling Scores", "Output scores before and after scaling",
+        "Both score columns are native PyTorch runs on the same inputs. Difference = normalized minus original. They agree mathematically; finite-precision evaluation may differ slightly. These are logits, not probabilities. Selected trace scores use the chosen mode.",
+        ["Output index", "Original native score", "Normalized native score", "Floating-point difference", "Selected trace score"],
+        score_rows,[20,29,31,32,29],(1,))
 
 
 def prepare_analysis_model(base_model, weight_mode="unscaled"):
@@ -481,6 +597,11 @@ def prepare_analysis_model(base_model, weight_mode="unscaled"):
     if mode not in ("scaled", "unscaled"):
         raise ValueError("WEIGHT_MODE must be 'scaled' or 'unscaled'.")
     selected = deepcopy(base_model)
+    # Keep exact pre-transformation parameters so scaled exports can explain
+    # the actual normalization, rather than normalizing +/-1 a second time.
+    selected.analysis_original_state_dict = {
+        name: value.detach().clone() for name, value in base_model.state_dict().items()
+    }
     selected.analysis_weight_mode = mode
     if mode == "scaled":
         rnn = selected.rnn
@@ -538,7 +659,7 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
         with ZipFile(path) as archive:
             metadata = archive.read("docProps/custom.xml") if "docProps/custom.xml" in archive.namelist() else None
         current = metadata is not None and any(
-            p.attrib.get("name") == "OSRPLayout" and any(child.text == "chronological-v3" for child in p)
+            p.attrib.get("name") == "OSRPLayout" and any(child.text == "chronological-v4-scaling" for child in p)
             for p in ET.fromstring(metadata))
         if current:
             print(f"Already saved: {path.resolve()}")
@@ -679,36 +800,11 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
         ["Output index", "Input at this index", "Contribution sum", "Output bias", "Calculated score", "Native score", "Difference", "Prediction", "Task target", "Check"],
         score_rows, [18, 24, 26, 21, 26, 26, 24, 23, 23, 15], (1,))
 
-    d = [abs(w_in[j][0]) for j in range(h_size)]
-    # The professor's rescaling divides by abs(input weight). If it is zero,
-    # that rescaling is undefined: leave those calculated cells explanatory.
-    def scaled(expression, numerator, divisor):
-        return formula(expression, numerator / divisor) if divisor else "Undefined: zero input weight"
-
-    add("Rescale Factors", "Rescaling factors and input weights",
-        "For each neuron j, d[j] = ABS(input weight). Divide its input weight and hidden biases by d[j]. Nonzero input weights become +1 or -1. All rescaled cells are derived values; the model is unchanged.",
-        ["Neuron", "Original input weight", "Scale d[j]", "Rescaled input weight", "Rescaled input bias", "Rescaled recurrent bias"],
-        [[f"H{j}", formula(ref("Input Weights", 2, j + 6), w_in[j][0]),
-          formula(f"ABS(B{j + 6})", d[j]),
-          scaled(f"B{j + 6}/C{j + 6}", w_in[j][0], d[j]),
-          scaled(f"{ref('Hidden Biases', 2, j + 6)}/C{j + 6}", b_in[j], d[j]),
-          scaled(f"{ref('Hidden Biases', 3, j + 6)}/C{j + 6}", b_rec[j], d[j])]
-         for j in range(h_size)], [18, 28, 23, 30, 30, 31])
-    add("Rescaled Recurrent", "Rescaled hidden-to-hidden weights",
-        "W_hh'[j,k] = W_hh[j,k] / d[j] x d[k]. Divide by the receiving neuron's scale and multiply by the sending neuron's scale. Rows receive; columns send. Inspect a blue cell to follow its source references.",
-        ["Receiving neuron"] + [f"From H{k}" for k in range(h_size)],
-        [[f"H{j}"] + [scaled(f"{ref('Recurrent Weights', k + 2, j + 6)}/{ref('Rescale Factors', 3, j + 6)}*{ref('Rescale Factors', 3, k + 6)}",
-                            w_rec[j][k] * d[k], d[j]) for k in range(h_size)] for j in range(h_size)],
-        [23] + [17] * h_size)
-    add("Rescaled Output", "Rescaled hidden-to-output weights",
-        "W_oh'[p,k] = W_oh[p,k] x d[k]. Multiply each column by its sending neuron's scale. The output bias stays unchanged. Together with rescaled hidden states h'[j] = h[j] / d[j], this preserves the mathematical output when all d[j] are nonzero.",
-        ["Output index"] + [f"From H{k}" for k in range(h_size)],
-        [[p] + [formula(f"{ref('Output Weights', k + 2, p + 6)}*{ref('Rescale Factors', 3, k + 6)}", w_out[p][k] * d[k])
-                for k in range(h_size)] for p in range(out_size)], [20] + [17] * h_size, (1,))
+    _add_scaling_sheets(add, model, inputs, sequence, states, scores)
     overview.extend([
         ["Input array", str(sequence), "Source: the notebook's existing x tensor; no duplicate-value restrictions are added."],
         ["Model", type(model).__name__, "One-layer ReLU RNN. Weights are read, never trained or modified."],
-        ["Weight mode", weight_mode, "All weights, individual calculations, hidden-state outputs and heatmaps use this representation. Scaled mode uses the professor's positive ReLU rescaling on a copy of the original model."],
+        ["Weight mode", weight_mode, "Processing weights and numbered calculations use this representation. Scaling reference tabs separately show the original-to-normalized transformation in either mode."],
         ["Dimensions", f"{steps} steps; {h_size} hidden neurons; {out_size} outputs", "Neuron H0 and output index 0 use zero-based numbering; processing steps start at 1."],
         ["Display decimals", decimals, "Formatting only. Formula-bar values and calculations keep their underlying precision. A displayed 0.00 may be a very small nonzero value."],
         ["Predicted index", predicted, "PyTorch argmax of the native output scores. On tied scores, argmax picks the first index."],
@@ -721,7 +817,7 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
         ["Hidden-state equation", "h[t] = ReLU(W_hi*x[t] + W_hh*h[t-1] + biases)", "ReLU sets a negative preactivation to zero and preserves a positive one. The initial hidden state is zero."],
         ["Source vs reconstruction", "Hidden States stores the native activations", "Each step is reconstructed using the preceding NATIVE hidden state. This isolates that step's arithmetic instead of accumulating reconstruction differences across steps."],
         ["Output equation", "logit[p] = SUM_k(W_oh[p,k]*h_final[k]) + bias[p]", "Only the final hidden state supplies the output layer. The score is not a probability."],
-        ["Rescaling", "d[j] = ABS(W_hi[j,0]); h'[j] = h[j]/d[j]", "Reference tabs apply the rescaling formula to the selected weights. If scaled mode is already selected, input weights are +/-1 and these reference tabs leave the representation unchanged. Division by zero is labeled undefined."],
+        ["Rescaling", "d[j] = ABS(W_hi[j,0]); h'[j] = h[j]/d[j]", "Scaling Guide and Rescale Factors identify the original factors before mode selection. Scaling Parameters lists every recurrent/output multiplier. Scaling Hidden States and Scaling Scores compare original and normalized native runs. Division by zero is labeled undefined."],
         ["Recalculation", "Open in Excel or another XLSX-compatible reader", "Formulas include cached results for immediate viewing. Excel recalculates on opening. Treat this as a trace of one run, not an editable replacement for the model."],
         ["Saving", path.name, f"Folder: {weight_mode}/calculations. Exporting the same array replaces its workbook within this mode. The other mode's workbook is kept separately. Close the workbook in Excel before exporting again."],
     ])
@@ -780,14 +876,15 @@ def plot_logits(x, model):
     plt.show()
 
 def get_rescaled_weights(model):
-    """
-    Returns rescaled weight matrices for an equivalent model where W_hi has ±1 entries.
-    Works because ReLU is positively homogeneous: relu(D⁻¹ z) = D⁻¹ relu(z) for positive D.
+    """Return normalized matrices for the supplied scalar-input ReLU model.
 
-    D = diag(|W_hi|)
-    W_hi' = D⁻¹ W_hi        (entries become ±1)
-    W_hh' = D⁻¹ W_hh D
-    W_oh' = W_oh D
+    d = abs(W_hi[:, 0]); D = diag(d), with all d > 0.
+    W_hi' = D^-1 W_hi; W_hh' = D^-1 W_hh D; W_oh' = W_oh D.
+    ReLU(D^-1 z) = D^-1 ReLU(z), so h' = D^-1 h preserves logits.
+    This plotting reference does not modify weights or return hidden biases.
+    prepare_analysis_model also transforms hidden biases for actual runs.
+    An already normalized model has d = 1; original factors in Excel come
+    from the snapshot captured before mode selection instead.
     """
     W_hi = model.rnn._flat_weights[0].detach()  # (hidden_size, 1)
     W_hh = model.rnn._flat_weights[1].detach()  # (hidden_size, hidden_size)
