@@ -1,5 +1,11 @@
 # Scaling in this OSRP model
 
+## CSV export update
+
+`export_calculation_workbook` now returns a folder of CSV tables rather than an XLSX file. Its name and arguments remain compatible with the notebook. Each input has its own folder under `saved_spreadsheets/<mode>/calculations/`, with one CSV per former worksheet and `index.csv` listing their titles and descriptions. CSV tables contain full-precision calculated values; formulas, display formatting, and embedded heatmaps are not included. Rerun the notebook to update values. `decimals` no longer rounds or formats exported numbers.
+
+Existing XLSX exports have CSV copies in adjacent folders with the same base names. Originals remain available. `convert_saved_csvs.ps1` can repeat this conversion using saved cell values, without recalculating formulas. The workbook-specific descriptions below document the earlier Excel format.
+
 Scaling changes the numerical units assigned to each hidden neuron while preserving the model's input-to-output function in exact arithmetic. This is a positive diagonal change of coordinates for a ReLU RNN. It does not train the network, change the input sequence, or give neurons new learned roles.
 
 ## The model being transformed

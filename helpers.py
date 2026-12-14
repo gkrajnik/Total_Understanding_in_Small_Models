@@ -623,18 +623,42 @@ def prepare_analysis_model(base_model, weight_mode="unscaled"):
     return selected
 
 
+def _write_calculation_csvs(path, sheets):
+    """Write one values-only CSV per calculation table and a table index."""
+    import csv
+
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / "index.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        index = csv.writer(handle)
+        index.writerow(["File", "Title", "Description"])
+        for sheet in sheets:
+            filename = f"{sheet['name']}.csv"
+            index.writerow([filename, sheet["title"], sheet["description"]])
+            with (path / filename).open("w", newline="", encoding="utf-8-sig") as table:
+                writer = csv.writer(table)
+                writer.writerow(sheet["headers"])
+                for row in sheet["rows"]:
+                    writer.writerow([
+                        value.result if isinstance(value, _ExcelFormula) else value
+                        for value in row
+                    ])
+
+
 def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
                                 decimals=2, overwrite=True):
-    """Trace this one-layer ReLU RNN into a readable workbook for one sequence.
+    """Export a one-layer ReLU RNN calculation trace as a folder of CSVs.
 
     All indices are zero-based, matching PyTorch. Steps are one-based.
     Full-precision weights and native hidden states are stored as references;
-    Excel formulas expose the individual multiplications, sums and ReLU.
-    `decimals` affects display only. No training or parameter changes occur.
+    Formula cells are exported as their calculated values at full precision.
+    CSV cannot store formulas, formatting, or embedded heatmap images.
+    `decimals` is retained for compatibility with existing notebook calls;
+    CSV numbers are not rounded. No training or parameter changes occur.
     The model returned by prepare_analysis_model determines the weight mode.
     Exports go in output_root / mode / calculations. Existing array-named
-    exports in that mode are replaced by default. Close the workbook in Excel
-    before exporting again so Windows allows the replacement.
+    exports in that mode are replaced by default. Each input gets a folder
+    with one CSV per table and index.csv describing the tables. The function
+    name is retained for compatibility; it returns the CSV folder path.
     """
     from pathlib import Path
 
@@ -652,19 +676,10 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
     weight_mode = getattr(model, "analysis_weight_mode", "unscaled")
     folder = Path(output_root) / weight_mode / "calculations"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{sequence}.xlsx"
+    path = folder / str(sequence)
     if path.exists() and not overwrite:
-        from zipfile import ZipFile
-        import xml.etree.ElementTree as ET
-        with ZipFile(path) as archive:
-            metadata = archive.read("docProps/custom.xml") if "docProps/custom.xml" in archive.namelist() else None
-        current = metadata is not None and any(
-            p.attrib.get("name") == "OSRPLayout" and any(child.text == "chronological-v4-scaling" for child in p)
-            for p in ET.fromstring(metadata))
-        if current:
-            print(f"Already saved: {path.resolve()}")
-            return path
-        print(f"Upgrading existing workbook to chronological layout: {path.resolve()}")
+        print(f"Already saved: {path.resolve()}")
+        return path
 
     with th.no_grad():
         hidden, final = rnn(inputs.unsqueeze(-1))
@@ -806,7 +821,7 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
         ["Model", type(model).__name__, "One-layer ReLU RNN. Weights are read, never trained or modified."],
         ["Weight mode", weight_mode, "Processing weights and numbered calculations use this representation. Scaling reference tabs separately show the original-to-normalized transformation in either mode."],
         ["Dimensions", f"{steps} steps; {h_size} hidden neurons; {out_size} outputs", "Neuron H0 and output index 0 use zero-based numbering; processing steps start at 1."],
-        ["Display decimals", decimals, "Formatting only. Formula-bar values and calculations keep their underlying precision. A displayed 0.00 may be a very small nonzero value."],
+        ["Numeric precision", "Full precision", "CSV stores calculated values without display rounding. The decimals argument is retained for notebook compatibility."],
         ["Predicted index", predicted, "PyTorch argmax of the native output scores. On tied scores, argmax picks the first index."],
         ["Task target index", target, "alg_zoo.tasks.task_2nd_argmax(x): argsort(x)[-2]. Tied input values follow that function's existing behavior; they are not treated as distinct-value ranks."],
         ["Prediction matches task", "Yes" if predicted == target else "No", "A model prediction can be incorrect even when every calculation check is OK."],
@@ -818,14 +833,386 @@ def export_calculation_workbook(x, model, output_root="saved_spreadsheets",
         ["Source vs reconstruction", "Hidden States stores the native activations", "Each step is reconstructed using the preceding NATIVE hidden state. This isolates that step's arithmetic instead of accumulating reconstruction differences across steps."],
         ["Output equation", "logit[p] = SUM_k(W_oh[p,k]*h_final[k]) + bias[p]", "Only the final hidden state supplies the output layer. The score is not a probability."],
         ["Rescaling", "d[j] = ABS(W_hi[j,0]); h'[j] = h[j]/d[j]", "Scaling Guide and Rescale Factors identify the original factors before mode selection. Scaling Parameters lists every recurrent/output multiplier. Scaling Hidden States and Scaling Scores compare original and normalized native runs. Division by zero is labeled undefined."],
-        ["Recalculation", "Open in Excel or another XLSX-compatible reader", "Formulas include cached results for immediate viewing. Excel recalculates on opening. Treat this as a trace of one run, not an editable replacement for the model."],
-        ["Saving", path.name, f"Folder: {weight_mode}/calculations. Exporting the same array replaces its workbook within this mode. The other mode's workbook is kept separately. Close the workbook in Excel before exporting again."],
+        ["Recalculation", "Rerun the notebook", "CSV contains calculated values, not live formulas. Editing a CSV does not rerun the model. Graphs are saved separately by the notebook's graph helpers."],
+        ["Saving", path.name, f"Folder: {weight_mode}/calculations. Each input folder contains one CSV per table and index.csv. Exporting the same array replaces its CSV tables within this mode."],
     ])
     sheets = _chronological_calculation_sheets(
         sheets, sequence, states, w_in, w_rec, w_out, b_in, b_rec, scores, decimals, weight_mode)
-    _write_calculation_xlsx(path, sheets, decimals)
-    print(f"Saved calculation workbook: {path.resolve()}")
+    _write_calculation_csvs(path, sheets)
+    print(f"Saved calculation CSVs: {path.resolve()}")
     return path
+
+def neuron_activations(x, model, neuron):
+    """Return selected neurons' activations after each input, without training.
+
+    ``neuron`` is zero-based: 0 selects H0, 15 selects H15 in the
+    example model. ``x`` can be a single sequence (a list or 1-D tensor)
+    or a batch shaped [batch, timesteps], as in the existing notebook.
+    Pass an integer for shape [batch, timesteps], or a nonempty list of
+    integers for shape [batch, timesteps, selected_neurons], in list order.
+    Uses the supplied model's current scaled or unscaled weights.
+
+    Example::
+
+        neuron = 0
+        activations = neuron_activations(x, model, neuron)
+        print(activations[0])  # First sequence, in timestep order.
+    """
+    multiple = isinstance(neuron, (list, tuple))
+    neurons = list(neuron) if multiple else [neuron]
+    if not neurons:
+        raise ValueError("Provide at least one neuron index.")
+    if any(isinstance(n, bool) or not isinstance(n, int) for n in neurons):
+        raise TypeError("neuron must be an integer or a list of integer indices.")
+    if model.rnn.num_layers != 1 or model.rnn.bidirectional:
+        raise ValueError("This helper expects a single-layer, unidirectional RNN.")
+    if any(not 0 <= n < model.rnn.hidden_size for n in neurons):
+        raise ValueError(
+            f"neuron must be between 0 and {model.rnn.hidden_size - 1}."
+        )
+
+    parameter = model.rnn.weight_ih_l0
+    inputs = th.as_tensor(x, dtype=parameter.dtype, device=parameter.device)
+    if inputs.ndim == 1:
+        inputs = inputs.unsqueeze(0)
+    if inputs.ndim != 2 or inputs.shape[0] == 0 or inputs.shape[1] == 0:
+        raise ValueError("x must be a nonempty sequence or [batch, timesteps] array.")
+    if not th.isfinite(inputs).all():
+        raise ValueError("x must contain only finite numbers.")
+
+    rnn_inputs = inputs.unsqueeze(-1)
+    if not model.rnn.batch_first:
+        rnn_inputs = rnn_inputs.transpose(0, 1)
+    with th.no_grad():
+        states, _ = model.rnn(rnn_inputs)
+    if not model.rnn.batch_first:
+        states = states.transpose(0, 1)
+    selection = neurons if multiple else neurons[0]
+    return states[:, :, selection].detach().clone()
+
+
+def plot_neuron_activations(x, model, neuron, sequence_index=0):
+    """Plot selected neurons' activations after each input in a sequence.
+
+    Pass neuron=0 or neuron=[0, 4, 7] for labeled lines on the same axes.
+    Neuron and sequence indices start at zero. For a single sequence,
+    leave sequence_index at 0. Returns (figure, axes) for customization
+    or saving with figure.savefig(...).
+    """
+    activations = neuron_activations(x, model, neuron)
+    neurons = list(neuron) if isinstance(neuron, (list, tuple)) else [neuron]
+    if activations.ndim == 2:
+        activations = activations.unsqueeze(-1)
+    if isinstance(sequence_index, bool) or not isinstance(sequence_index, int):
+        raise TypeError("sequence_index must be an integer index.")
+    if not 0 <= sequence_index < activations.shape[0]:
+        raise ValueError(
+            f"sequence_index must be between 0 and {activations.shape[0] - 1}."
+        )
+
+    inputs = th.as_tensor(x).detach().cpu()
+    if inputs.ndim == 1:
+        inputs = inputs.unsqueeze(0)
+    values = activations[sequence_index].cpu()
+    sequence = inputs[sequence_index].tolist()
+    timesteps = list(range(1, len(values) + 1))
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    colors = plt.get_cmap("tab20")
+    for column, index in enumerate(neurons):
+        ax.plot(timesteps, values[:, column].tolist(), marker="o",
+                linewidth=2, color=colors(column % 20), label=f"H{index}")
+    ax.set_xticks(timesteps)
+    ax.set_xticklabels([f"{t}\nx={value:g}" for t, value in zip(timesteps, sequence)])
+    ax.set_xlabel("Timestep and input value (activation measured after input)")
+    ax.set_ylabel("Activation")
+    mode = getattr(model, "analysis_weight_mode", "unspecified")
+    labels = ", ".join(f"H{index}" for index in neurons)
+    ax.set_title(f"Neurons {labels} | {mode} weights | sequence {sequence_index}")
+    ax.legend(title="Neuron")
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    plt.show()
+    return fig, ax
+
+
+def mute_neurons(x, model, neuron, sequence_index=0, plot=True):
+    """Compare normal output with selected neurons clamped to zero.
+
+    Accepts one index or a list, e.g. neuron=0 or neuron=[0, 4]. Muting
+    happens AFTER every RNN step, before recurrence and the final output
+    layer. Starts from a zero hidden state. The model's parameters and
+    training mode are unchanged; later ordinary model calls are unaffected.
+
+    This is for the project's single-layer scalar-input RNN with a linear
+    readout of the final hidden state. Returns a dictionary of detached
+    tensors for the entire batch: hidden states [batch, time, hidden],
+    scores [batch, outputs], and predictions [batch]. Predictions are
+    zero-based output positions; score_change is muted minus original.
+    If plot=True, plots output scores for sequence_index and adds figure
+    and axes to the result. Outlines both bars at the position with the
+    largest absolute score change (first position on ties), and reports
+    original/muted predictions and the actual task target. Actual targets
+    use task_2nd_argmax, including its existing handling of tied inputs.
+    No softmax is applied to the output scores.
+    """
+    # Reuse input/index validation.
+    neuron_activations(x, model, neuron)
+    neurons = list(neuron) if isinstance(neuron, (list, tuple)) else [neuron]
+    if model.rnn.input_size != 1:
+        raise ValueError("This helper expects a scalar-input RNN.")
+    parameter = model.rnn.weight_ih_l0
+    inputs = th.as_tensor(x, dtype=parameter.dtype, device=parameter.device)
+    if inputs.ndim == 1:
+        inputs = inputs.unsqueeze(0)
+    if inputs.shape[1] < 2:
+        raise ValueError("At least two inputs are required for second-argmax targets.")
+    if isinstance(sequence_index, bool) or not isinstance(sequence_index, int):
+        raise TypeError("sequence_index must be an integer index.")
+    if not 0 <= sequence_index < inputs.shape[0]:
+        raise ValueError(f"sequence_index must be between 0 and {inputs.shape[0] - 1}.")
+
+    with th.no_grad():
+        native_inputs = inputs.unsqueeze(-1)
+        if not model.rnn.batch_first:
+            native_inputs = native_inputs.transpose(0, 1)
+        original_states, original_final = model.rnn(native_inputs)
+        original_scores = model.linear(original_final[0])
+        if not model.rnn.batch_first:
+            original_states = original_states.transpose(0, 1)
+
+        hidden = inputs.new_zeros(1, inputs.shape[0], model.rnn.hidden_size)
+        muted_states = []
+        for timestep in range(inputs.shape[1]):
+            step = inputs[:, timestep:timestep + 1].unsqueeze(-1)
+            if not model.rnn.batch_first:
+                step = step.transpose(0, 1)
+            _, hidden = model.rnn(step, hidden)
+            hidden[:, :, neurons] = 0
+            muted_states.append(hidden[0].clone())
+        muted_states = th.stack(muted_states, dim=1)
+        muted_scores = model.linear(hidden[0])
+
+    result = {
+        "muted_neurons": neurons,
+        "original_hidden": original_states.detach(),
+        "muted_hidden": muted_states.detach(),
+        "original_scores": original_scores.detach(),
+        "muted_scores": muted_scores.detach(),
+        "score_change": (muted_scores - original_scores).detach(),
+        "original_prediction": original_scores.argmax(dim=-1),
+        "muted_prediction": muted_scores.argmax(dim=-1),
+    }
+    result["actual_position"] = th.tensor(
+        [int(task_2nd_argmax(row).item()) for row in inputs],
+        dtype=th.long, device=inputs.device,
+    )
+    result["largest_change_position"] = result["score_change"].abs().argmax(dim=-1)
+    result["largest_score_change"] = result["score_change"].gather(
+        1, result["largest_change_position"].unsqueeze(1)
+    ).squeeze(1)
+    if plot:
+        original = original_scores[sequence_index].cpu().tolist()
+        muted = muted_scores[sequence_index].cpu().tolist()
+        positions = list(range(len(original)))
+        fig, ax = plt.subplots(figsize=(10, 4))
+        original_bars = ax.bar([p - 0.2 for p in positions], original, width=0.4, label="Original")
+        muted_bars = ax.bar([p + 0.2 for p in positions], muted, width=0.4, label="Muted")
+        largest = result["largest_change_position"][sequence_index].item()
+        change = result["largest_score_change"][sequence_index].item()
+        for bars in (original_bars, muted_bars):
+            bars[largest].set_edgecolor("crimson")
+            bars[largest].set_linewidth(3)
+        original_bars[largest].set_label("Largest absolute change")
+        ax.set_xticks(positions)
+        ax.set_xlabel("Output position (zero-based)")
+        ax.set_ylabel("Output score (logit)")
+        before = result["original_prediction"][sequence_index].item()
+        after = result["muted_prediction"][sequence_index].item()
+        actual = result["actual_position"][sequence_index].item()
+        labels = ", ".join(f"H{n}" for n in neurons)
+        ax.set_title(
+            f"Muted {labels} | Original prediction: {before} | Muted prediction: {after} | Actual: {actual}\n"
+            f"Largest absolute change at position {largest}: {change:+.6g} (muted - original)"
+        )
+        print(f"Sequence {sequence_index} | Actual position: {actual}")
+        print(f"Original prediction: {before} ({'correct' if before == actual else 'incorrect'})")
+        print(f"Muted prediction: {after} ({'correct' if after == actual else 'incorrect'})")
+        print(f"Largest absolute score change: position {largest}, "
+              f"{original[largest]:.6g} -> {muted[largest]:.6g} (change {change:+.6g})")
+        ax.legend()
+        ax.grid(axis="y", alpha=0.3)
+        fig.tight_layout()
+        plt.show()
+        result.update(figure=fig, axes=ax)
+    return result
+
+
+def create_test_inputs(num_sequences=1000, sequence_length=10,
+                       low=0.0, high=10.0, seed=None):
+    """Generate independent uniform random inputs for accuracy experiments.
+
+    Returns a CPU float32 tensor [num_sequences, sequence_length] with
+    values sampled from [low, high). Defaults are an experimental choice,
+    not a claim about the model's training distribution. The example model
+    expects sequences of length 10. Set seed to an integer to reproduce
+    the same batch in the same PyTorch environment, or leave it as None
+    for a fresh batch. Uses a local generator, leaving global RNG untouched.
+
+    Example::
+
+        test_inputs = create_test_inputs(num_sequences=1000, seed=42)
+        results = plot_muting_accuracy(test_inputs, model)
+    """
+    import math
+    from numbers import Real
+
+    for name, value, minimum in (("num_sequences", num_sequences, 1),
+                                  ("sequence_length", sequence_length, 2)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer.")
+        if value < minimum:
+            raise ValueError(f"{name} must be at least {minimum}.")
+    if any(isinstance(value, bool) or not isinstance(value, Real)
+           for value in (low, high)):
+        raise TypeError("low and high must be real numbers.")
+    if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        raise ValueError("low and high must be finite, with low < high.")
+    # Keep the float32 output representable, including the interval width.
+    limit = th.finfo(th.float32).max
+    if max(abs(low), abs(high), high - low) > limit:
+        raise ValueError("The requested range is too large for float32 inputs.")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise TypeError("seed must be an integer or None.")
+
+    generator = th.Generator(device="cpu")
+    if seed is None:
+        generator.seed()
+    else:
+        generator.manual_seed(seed)
+    return th.empty(num_sequences, sequence_length, dtype=th.float32).uniform_(
+        low, high, generator=generator
+    )
+
+
+def plot_muting_accuracy(x, model, neurons=None):
+    """Plot accuracy and cross-entropy loss with each neuron muted separately.
+
+    Supply a batch of test sequences as x=[sequence_1, sequence_2, ...]
+    or a [batch, timesteps] tensor. A single sequence also works, but its
+    accuracy is only 0% or 100%. Each selected neuron is independently
+    clamped to zero at EVERY timestep; neurons are never muted together.
+    Accepts an integer, list, tuple, or range of zero-based neuron indices.
+    Omit neurons (or pass None) to test every neuron in the model.
+
+    Accuracy uses task_2nd_argmax targets, including its tie convention.
+    Bars show accuracy as a percentage, with the original model first.
+    Returned accuracies are fractions
+    in [0, 1]; accuracy_change_pp uses percentage points. The supplied model
+    is unchanged. Results describe only the supplied test sequences.
+    The second panel shows mean cross-entropy of raw logits against the
+    task targets (lower is better). This evaluation metric need not be the
+    model's original training objective. Also returns per-sequence losses;
+    muted_sequence_losses has shape [selected_neurons, batch].
+    """
+    if neurons is None:
+        neurons = range(model.rnn.hidden_size)
+    selected = list(neurons) if isinstance(neurons, (list, tuple, range)) else [neurons]
+    # Validate the entire selection before running individual interventions.
+    neuron_activations(x, model, selected)
+    selected = list(dict.fromkeys(selected))
+    muted_accuracies = []
+    muted_predictions = []
+    muted_sequence_losses = []
+    for neuron in selected:
+        comparison = mute_neurons(x, model, neuron, plot=False)
+        targets = comparison["actual_position"]
+        muted_predictions.append(comparison["muted_prediction"])
+        muted_sequence_losses.append(th.nn.functional.cross_entropy(
+            comparison["muted_scores"], targets, reduction="none"
+        ))
+        muted_accuracies.append(
+            (comparison["muted_prediction"] == targets).float().mean().item()
+        )
+
+    baseline_predictions = comparison["original_prediction"]
+    baseline = (baseline_predictions == targets).float().mean().item()
+    original_sequence_losses = th.nn.functional.cross_entropy(
+        comparison["original_scores"], targets, reduction="none"
+    )
+    original_loss = original_sequence_losses.mean().item()
+    muted_losses = [loss.mean().item() for loss in muted_sequence_losses]
+    changes = [100 * (accuracy - baseline) for accuracy in muted_accuracies]
+    count = targets.numel()
+    fig, (ax, loss_ax) = plt.subplots(
+        2, 1, figsize=(max(7, (len(selected) + 1) * 0.8), 9), sharex=True
+    )
+    positions = list(range(len(selected) + 1))
+    percentages = [100 * baseline] + [100 * accuracy for accuracy in muted_accuracies]
+    bars = ax.bar(positions, percentages,
+                  color=["#4c72b0"] + ["#dd8452"] * len(selected))
+    ax.axhline(100 * baseline, color="#4c72b0", linewidth=1,
+               linestyle="--", alpha=0.6)
+    ax.set_xticks(positions)
+    ax.set_xticklabels(["Original"] + [f"Mute H{neuron}" for neuron in selected],
+                       rotation=45, ha="right")
+    ax.set_xlabel("Original model and neurons muted independently at every timestep")
+    ax.set_ylabel("Accuracy (%)")
+    mode = getattr(model, "analysis_weight_mode", "unspecified")
+    ax.set_title(
+        f"Accuracy after muting individual neurons | {mode} weights\n"
+        f"Original accuracy: {baseline:.1%} | Test sequences: {count}"
+    )
+    for bar, percentage in zip(bars, percentages):
+        ax.annotate(f"{percentage:.1f}%",
+                    xy=(bar.get_x() + bar.get_width() / 2, percentage),
+                    xytext=(0, 5),
+                    textcoords="offset points", ha="center",
+                    va="bottom")
+    ax.set_ylim(0, 110)
+    ax.set_yticks(range(0, 101, 20))
+    ax.grid(axis="y", alpha=0.3)
+    loss_values = [original_loss] + muted_losses
+    loss_bars = loss_ax.bar(
+        positions, loss_values,
+        color=["#4c72b0"] + ["#dd8452"] * len(selected)
+    )
+    loss_ax.axhline(original_loss, color="#4c72b0", linestyle="--", alpha=0.6)
+    loss_ax.set_ylabel("Mean cross-entropy loss")
+    loss_ax.set_title("Loss on the same test sequences (lower is better)")
+    loss_ax.set_xlabel("Original model and neurons muted independently at every timestep")
+    ax.set_xlabel("")
+    for bar, loss in zip(loss_bars, loss_values):
+        loss_ax.annotate(f"{loss:.3g}",
+                         xy=(bar.get_x() + bar.get_width() / 2, loss),
+                         xytext=(0, 5), textcoords="offset points",
+                         ha="center", va="bottom")
+    loss_ax.set_ylim(0, max(0.1, max(loss_values) * 1.2))
+    loss_ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    print(f"Original accuracy: {baseline:.2%} | Loss: {original_loss:.6g} | Sequences: {count}")
+    for neuron, accuracy, change, loss in zip(selected, muted_accuracies, changes, muted_losses):
+        print(f"Mute H{neuron}: {accuracy:.2%} accuracy ({change:+.2f} percentage points) "
+              f"| Loss: {loss:.6g}")
+    plt.show()
+    return {
+        "neurons": selected,
+        "num_sequences": count,
+        "original_accuracy": baseline,
+        "muted_accuracies": muted_accuracies,
+        "accuracy_change_pp": changes,
+        "original_loss": original_loss,
+        "muted_losses": muted_losses,
+        "original_sequence_losses": original_sequence_losses,
+        "muted_sequence_losses": th.stack(muted_sequence_losses, dim=0),
+        "actual_position": targets,
+        "original_prediction": baseline_predictions,
+        "muted_predictions": th.stack(muted_predictions, dim=0),
+        "figure": fig,
+        "axes": ax,
+        "loss_axes": loss_ax,
+    }
+
 
 def hidden_state_evolution(x, model):
     x = x.to(th.float32)
